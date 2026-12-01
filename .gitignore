@@ -1,0 +1,15 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+package-lock.json
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.local
