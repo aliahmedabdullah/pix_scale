@@ -1,0 +1,44 @@
+[package]
+name = "pixscale"
+version = "1.0.0"
+description = "Offline-first Bulk Image Resizer & Format Converter built with Tauri v2 and Rust"
+authors = ["PixScale Contributors"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "pixscale_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "rayon"] }
+jpeg-encoder = "0.6"
+webp = "0.3"
+kamadak-exif = "0.5"
+rayon = "1.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+walkdir = "2.5"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+thiserror = "2"
+tempfile = "3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true

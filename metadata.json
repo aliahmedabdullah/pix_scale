@@ -1,0 +1,6 @@
+{
+  "name": "PixScale — Bulk Image Resizer & Format Converter",
+  "description": "Offline-first Tauri v2 desktop application for batch resizing and converting JPEG, PNG, and WebP images locally with Rust.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
