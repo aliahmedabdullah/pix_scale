@@ -18,12 +18,16 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let data_dir = app
+            let db_path = app
                 .path()
                 .app_local_data_dir()
-                .expect("Unable to resolve app local data directory");
-            let db_path = data_dir.join("history.sqlite3");
-            let history = HistoryStore::open(&db_path).expect("Failed to open local history DB");
+                .unwrap_or_else(|_| std::env::temp_dir().join("pixscale"))
+                .join("history.sqlite3");
+
+            let history = HistoryStore::open(&db_path)
+                .or_else(|_| HistoryStore::open(&std::env::temp_dir().join("pixscale_history.sqlite3")))
+                .or_else(|_| HistoryStore::open_in_memory())
+                .expect("Failed to initialize history store");
 
             app.manage(AppState {
                 batch_control: Arc::new(BatchControl::default()),
@@ -35,6 +39,7 @@ pub fn run() {
             commands::select_images,
             commands::select_input_folder,
             commands::select_output_folder,
+            commands::inspect_dropped_paths,
             commands::get_image_metadata,
             commands::generate_thumbnail,
             commands::start_batch_processing,

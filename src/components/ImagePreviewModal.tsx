@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { convertFileSrc } from '@tauri-apps/api/core';
 import {
   ZoomIn,
   ZoomOut,
@@ -18,6 +19,7 @@ import type {
   QueuedImage,
 } from '../types';
 import { cn, formatBytes, formatFormatLabel } from '../lib/utils';
+import { isTauriRuntime } from '../lib/backend';
 import { describeExifOrientation } from '../lib/exif';
 import { downloadSingleResult, generateSingleWebPreview } from '../lib/webEngine';
 import { Button } from './ui/primitives';
@@ -85,10 +87,13 @@ export function ImagePreviewModal({
       try {
         if (target.mode === 'result' && target.resultItem) {
           const r = target.resultItem;
+          const inTauri = isTauriRuntime();
           setPreviewData({
             filename: r.outputFilename || r.originalFilename,
-            originalUrl: r.originalUrl || r.thumbnailUrl,
-            outputUrl: r.outputUrl || r.thumbnailUrl,
+            originalUrl:
+              r.originalUrl || (inTauri && r.sourcePath ? convertFileSrc(r.sourcePath) : r.thumbnailUrl),
+            outputUrl:
+              r.outputUrl || (inTauri && r.outputPath ? convertFileSrc(r.outputPath) : r.thumbnailUrl),
             origW: r.originalWidth,
             origH: r.originalHeight,
             outW: r.outputWidth,
@@ -122,10 +127,11 @@ export function ImagePreviewModal({
               exifOrientation: q.exifOrientation,
             });
           } else {
+            const fullSrc = isTauriRuntime() && q.path ? convertFileSrc(q.path) : q.thumbnailUrl;
             setPreviewData({
               filename: q.filename,
-              originalUrl: q.thumbnailUrl,
-              outputUrl: q.thumbnailUrl,
+              originalUrl: fullSrc,
+              outputUrl: fullSrc,
               origW: q.width,
               origH: q.height,
               outW: q.width,

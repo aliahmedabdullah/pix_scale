@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, State, Window};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
@@ -12,6 +13,7 @@ use crate::models::{
     SystemInfo,
 };
 use crate::processor::{run_batch, BatchControl};
+use crate::security::normalize_canonical_path;
 
 pub struct AppState {
     pub batch_control: Arc<BatchControl>,
@@ -19,59 +21,120 @@ pub struct AppState {
 }
 
 #[tauri::command]
-pub async fn select_images(app: AppHandle) -> Result<Vec<ImageMetadata>, String> {
-    let paths = app
-        .dialog()
-        .file()
-        .add_filter("Supported Images", &["jpg", "jpeg", "png", "webp"])
-        .blocking_pick_files();
+pub async fn select_images(app: AppHandle, _window: Window) -> Result<Vec<ImageMetadata>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[allow(unused_mut)]
+        let mut builder = app
+            .dialog()
+            .file()
+            .add_filter("Supported Images", &["jpg", "jpeg", "png", "webp"]);
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            builder = builder.set_parent(&_window);
+        }
+        let Some(file_paths) = builder.blocking_pick_files() else {
+            return Ok(Vec::new());
+        };
 
-    let Some(file_paths) = paths else {
-        return Ok(Vec::new());
-    };
-
-    let mut items = Vec::new();
-    for fp in file_paths {
-        if let Ok(path_buf) = fp.into_path() {
-            if let Ok(meta) = inspect_image_metadata(&path_buf, None) {
-                items.push(meta);
+        let mut items = Vec::new();
+        for fp in file_paths {
+            if let Ok(path_buf) = fp.into_path() {
+                if let Ok(meta) = inspect_image_metadata(&path_buf, None) {
+                    items.push(meta);
+                }
             }
         }
-    }
-    Ok(items)
+        Ok(items)
+    })
+    .await
+    .map_err(|e| format!("File dialog task failed: {e}"))?
 }
 
 #[tauri::command]
 pub async fn select_input_folder(
     app: AppHandle,
+    _window: Window,
     include_subfolders: bool,
 ) -> Result<Vec<ImageMetadata>, String> {
-    let folder = app.dialog().file().blocking_pick_folder();
-    let Some(folder_path) = folder else {
-        return Ok(Vec::new());
-    };
-    let dir_buf = folder_path.into_path().map_err(|e| e.to_string())?;
-    let scanned = scan_folder_for_images(&dir_buf, include_subfolders)?;
-
-    let mut items = Vec::new();
-    for (p, rel) in scanned {
-        if let Ok(meta) = inspect_image_metadata(&p, Some(rel)) {
-            items.push(meta);
+    tauri::async_runtime::spawn_blocking(move || {
+        #[allow(unused_mut)]
+        let mut builder = app.dialog().file();
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            builder = builder.set_parent(&_window);
         }
-    }
-    Ok(items)
+        let Some(folder_path) = builder.blocking_pick_folder() else {
+            return Ok(Vec::new());
+        };
+        let dir_buf = folder_path.into_path().map_err(|e| e.to_string())?;
+        let scanned = scan_folder_for_images(&dir_buf, include_subfolders)?;
+
+        let mut items = Vec::new();
+        for (p, rel) in scanned {
+            if let Ok(meta) = inspect_image_metadata(&p, Some(rel)) {
+                items.push(meta);
+            }
+        }
+        Ok(items)
+    })
+    .await
+    .map_err(|e| format!("Folder dialog task failed: {e}"))?
 }
 
 #[tauri::command]
-pub async fn select_output_folder(app: AppHandle) -> Result<Option<String>, String> {
-    let folder = app.dialog().file().blocking_pick_folder();
-    match folder {
-        Some(fp) => {
-            let pb = fp.into_path().map_err(|e| e.to_string())?;
-            Ok(Some(pb.to_string_lossy().to_string()))
+pub async fn select_output_folder(app: AppHandle, _window: Window) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[allow(unused_mut)]
+        let mut builder = app.dialog().file();
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            builder = builder.set_parent(&_window);
         }
-        None => Ok(None),
-    }
+        match builder.blocking_pick_folder() {
+            Some(fp) => {
+                let pb = normalize_canonical_path(fp.into_path().map_err(|e| e.to_string())?);
+                Ok(Some(pb.to_string_lossy().to_string()))
+            }
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|e| format!("Output folder dialog task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn inspect_dropped_paths(
+    paths: Vec<String>,
+    include_subfolders: bool,
+) -> Result<Vec<ImageMetadata>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+
+        for raw in paths {
+            let pb = PathBuf::from(&raw);
+            if pb.is_dir() {
+                if let Ok(scanned) = scan_folder_for_images(&pb, include_subfolders) {
+                    for (p, rel) in scanned {
+                        if let Ok(meta) = inspect_image_metadata(&p, Some(rel)) {
+                            if seen.insert(meta.path.clone()) {
+                                items.push(meta);
+                            }
+                        }
+                    }
+                }
+            } else if pb.is_file() {
+                if let Ok(meta) = inspect_image_metadata(&pb, None) {
+                    if seen.insert(meta.path.clone()) {
+                        items.push(meta);
+                    }
+                }
+            }
+        }
+        Ok(items)
+    })
+    .await
+    .map_err(|e| format!("Drop inspection task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -162,12 +225,12 @@ pub fn clear_processing_history(state: State<'_, AppState>) -> Result<(), String
 
 #[tauri::command]
 pub fn open_output_folder(app: AppHandle, path: String) -> Result<(), String> {
-    let pb = PathBuf::from(&path);
+    let pb = normalize_canonical_path(PathBuf::from(&path));
     if !pb.exists() {
-        return Err(format!("Path does not exist: {path}"));
+        return Err(format!("Path does not exist: {}", pb.display()));
     }
     app.opener()
-        .open_path(path, None::<&str>)
+        .open_path(pb.to_string_lossy().to_string(), None::<&str>)
         .map_err(|e| e.to_string())
 }
 

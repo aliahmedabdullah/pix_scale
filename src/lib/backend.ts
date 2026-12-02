@@ -53,6 +53,14 @@ export async function selectInputFolderNative(includeSubfolders: boolean): Promi
   return invoke<QueuedImage[]>('select_input_folder', { includeSubfolders });
 }
 
+export async function inspectDroppedPathsNative(
+  paths: string[],
+  includeSubfolders: boolean
+): Promise<QueuedImage[]> {
+  if (!isTauriRuntime() || paths.length === 0) return [];
+  return invoke<QueuedImage[]>('inspect_dropped_paths', { paths, includeSubfolders });
+}
+
 export async function selectOutputFolder(): Promise<string | null> {
   if (isTauriRuntime()) {
     return invoke<string | null>('select_output_folder');

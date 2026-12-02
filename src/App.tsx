@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { AlertCircle, CheckCircle2, Play, X } from 'lucide-react';
 import type {
   AppSettings,
@@ -19,6 +20,7 @@ import {
   clearProcessingHistory,
   getProcessingHistory,
   getSystemInfo,
+  inspectDroppedPathsNative,
   isTauriRuntime,
   loadSettings,
   openOutputFolder,
@@ -58,6 +60,7 @@ export default function App() {
 
   const [queue, setQueue] = useState<QueuedImage[]>([]);
   const [isImporting, setIsImporting] = useState(false);
+  const [nativeDragging, setNativeDragging] = useState(false);
   const [importNotice, setImportNotice] = useState<{
     type: 'info' | 'warning';
     message: string;
@@ -80,11 +83,8 @@ export default function App() {
     [settings.customPresets]
   );
 
-  // Load system info & history on mount
-  useEffect(() => {
-    getSystemInfo().then(setSystemInfo).catch(() => {});
-    getProcessingHistory().then(setHistory).catch(() => {});
-  }, []);
+  const includeSubfoldersRef = useRef(settings.includeSubfolders);
+  includeSubfoldersRef.current = settings.includeSubfolders;
 
   // Apply Dark / Light / System theme cleanly
   useEffect(() => {
@@ -189,6 +189,54 @@ export default function App() {
     },
     []
   );
+
+  // Load system info & history on mount, and attach native Tauri drag-and-drop listener
+  useEffect(() => {
+    getSystemInfo().then(setSystemInfo).catch(() => {});
+    getProcessingHistory().then(setHistory).catch(() => {});
+
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        const payload = event.payload;
+        if (payload.type === 'enter' || payload.type === 'over') {
+          setNativeDragging(true);
+        } else if (payload.type === 'leave') {
+          setNativeDragging(false);
+        } else if (payload.type === 'drop') {
+          setNativeDragging(false);
+          if (!payload.paths || payload.paths.length === 0) return;
+          setIsImporting(true);
+          try {
+            const items = await inspectDroppedPathsNative(
+              payload.paths,
+              includeSubfoldersRef.current
+            );
+            mergeIntoQueue(items, []);
+          } catch (err) {
+            setImportNotice({
+              type: 'warning',
+              message: err instanceof Error ? err.message : 'Failed to import dropped files',
+            });
+          } finally {
+            setIsImporting(false);
+          }
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [mergeIntoQueue]);
 
   // Process a list of browser File objects with controlled inspection batches
   const ingestWebFiles = useCallback(
@@ -507,9 +555,7 @@ export default function App() {
         ref={folderInputRef}
         type="file"
         multiple
-        // @ts-expect-error webkitdirectory is a standard Chromium/WebKit/Firefox attribute
-        webkitdirectory=""
-        directory=""
+        {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
         onChange={handleFolderInputChange}
         className="hidden"
       />
@@ -593,6 +639,7 @@ export default function App() {
                     <DropZone
                       compact={queue.length > 0}
                       isImporting={isImporting}
+                      nativeDragging={nativeDragging}
                       includeSubfolders={settings.includeSubfolders}
                       onToggleSubfolders={(v) =>
                         handleUpdateSettings({ ...settings, includeSubfolders: v })

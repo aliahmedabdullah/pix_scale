@@ -73,10 +73,11 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          npx tauri build --bundles nsis
+          npx tauri build --no-bundle
           New-Item -ItemType Directory -Force -Path dist-artifacts | Out-Null
-          Copy-Item "src-tauri/target/release/bundle/nsis/*.exe" dist-artifacts/
           Copy-Item "src-tauri/target/release/pixscale.exe" "dist-artifacts/PixScale_1.0.0_x64-portable.exe"
+          npx tauri build --bundles nsis
+          Copy-Item "src-tauri/target/release/bundle/nsis/*.exe" dist-artifacts/
 
       - name: Build Linux package (.deb)
         if: matrix.os == 'ubuntu-latest'

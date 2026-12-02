@@ -9,11 +9,7 @@ pub struct HistoryStore {
 }
 
 impl HistoryStore {
-    pub fn open(db_path: &Path) -> Result<Self, String> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let conn = Connection::open(db_path).map_err(|e| format!("Failed to open SQLite DB: {e}"))?;
+    fn init_schema(conn: &Connection) -> Result<(), String> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS processing_history (
                 id TEXT PRIMARY KEY,
@@ -30,7 +26,25 @@ impl HistoryStore {
                 elapsed_ms INTEGER NOT NULL
             );",
         )
-        .map_err(|e| format!("Failed to initialize history schema: {e}"))?;
+        .map_err(|e| format!("Failed to initialize history schema: {e}"))
+    }
+
+    pub fn open(db_path: &Path) -> Result<Self, String> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let conn = Connection::open(db_path).map_err(|e| format!("Failed to open SQLite DB: {e}"))?;
+        Self::init_schema(&conn)?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| format!("Failed to open in-memory SQLite DB: {e}"))?;
+        Self::init_schema(&conn)?;
 
         Ok(Self {
             conn: Mutex::new(conn),

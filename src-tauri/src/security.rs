@@ -18,6 +18,23 @@ pub enum SecurityError {
     Io(#[from] std::io::Error),
 }
 
+/// Strips the Windows `\\?\` extended-length path prefix returned by `std::fs::canonicalize()`
+/// so paths remain compatible with Windows Explorer, WebView2 asset URLs, and UI display.
+pub fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
 /// Canonicalizes and validates that a source path exists, is a regular file,
 /// and has an allowed image extension (jpg, jpeg, png, webp).
 pub fn validate_input_image_path(path: &Path) -> Result<(PathBuf, ImageFormatKind), SecurityError> {
@@ -25,7 +42,7 @@ pub fn validate_input_image_path(path: &Path) -> Result<(PathBuf, ImageFormatKin
         return Err(SecurityError::InvalidPath("Path is empty".into()));
     }
 
-    let canonical = fs::canonicalize(path)?;
+    let canonical = normalize_canonical_path(fs::canonicalize(path)?);
     if !canonical.is_file() {
         return Err(SecurityError::InvalidPath(format!(
             "{} is not a regular file",
@@ -142,7 +159,7 @@ pub fn resolve_safe_output_path(
     }
 
     // Strict original-file protection: never allow output to match source path
-    if let Ok(canon_parent) = fs::canonicalize(&target_dir) {
+    if let Ok(canon_parent) = fs::canonicalize(&target_dir).map(normalize_canonical_path) {
         if let Some(fname) = candidate.file_name() {
             let full_candidate = canon_parent.join(fname);
             if full_candidate == source_canonical {
@@ -153,7 +170,7 @@ pub fn resolve_safe_output_path(
         }
     }
 
-    Ok(Some(candidate))
+    Ok(Some(normalize_canonical_path(candidate)))
 }
 
 /// Parses a `#RRGGBB` hex string into `(r, g, b)`. Defaults to white `(255, 255, 255)` if malformed.

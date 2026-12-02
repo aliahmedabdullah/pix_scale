@@ -120,7 +120,7 @@ pub fn generate_thumbnail_data_uri(
         "image/png"
     } else {
         let rgb = thumb.to_rgb8();
-        let mut enc = jpeg_encoder::Encoder::new(&mut buf, 75);
+        let enc = jpeg_encoder::Encoder::new(&mut buf, 75);
         enc.encode(
             rgb.as_raw(),
             rgb.width() as u16,

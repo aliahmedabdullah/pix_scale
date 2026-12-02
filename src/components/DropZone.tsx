@@ -6,6 +6,7 @@ import { Button, Switch } from './ui/primitives';
 interface DropZoneProps {
   compact?: boolean;
   isImporting: boolean;
+  nativeDragging?: boolean;
   includeSubfolders: boolean;
   onToggleSubfolders: (value: boolean) => void;
   onPickImages: () => void;
@@ -16,6 +17,7 @@ interface DropZoneProps {
 export function DropZone({
   compact = false,
   isImporting,
+  nativeDragging = false,
   includeSubfolders,
   onToggleSubfolders,
   onPickImages,
@@ -23,6 +25,7 @@ export function DropZone({
   onDropDataTransfer,
 }: DropZoneProps) {
   const [isDragging, setIsDragging] = useState(false);
+  const dragActive = isDragging || nativeDragging;
   const dragDepthRef = useRef(0);
 
   const handleDragEnter = (e: React.DragEvent) => {
@@ -66,7 +69,7 @@ export function DropZone({
       onDrop={handleDrop}
       className={cn(
         'relative overflow-hidden rounded-2xl transition-all duration-150 surface-card',
-        isDragging
+        dragActive
           ? 'ring-2 ring-[#5B6EF5] bg-indigo-50/90 dark:bg-indigo-950/40'
           : 'hover:border-indigo-300/80 dark:hover:border-indigo-500/35',
         compact ? 'px-5 py-4' : 'px-8 py-12'
@@ -104,7 +107,7 @@ export function DropZone({
             >
               {isImporting
                 ? 'Scanning and inspecting images…'
-                : isDragging
+                : dragActive
                   ? 'Drop images or folders to add to queue'
                   : compact
                     ? 'Drop more images or folders here'

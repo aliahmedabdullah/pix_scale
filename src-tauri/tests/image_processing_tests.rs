@@ -23,7 +23,7 @@ fn make_rgb_image(path: &Path, w: u32, h: u32, fmt: ImageFormat) {
 
 fn make_transparent_png(path: &Path, w: u32, h: u32) {
     let mut img = RgbaImage::new(w, h);
-    for (x, y, px) in img.enumerate_pixels_mut() {
+    for (x, _y, px) in img.enumerate_pixels_mut() {
         if x < w / 2 {
             *px = Rgba([0, 0, 0, 0]); // Fully transparent left half
         } else {
