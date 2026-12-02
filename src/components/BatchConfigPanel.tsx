@@ -220,7 +220,20 @@ export function BatchConfigPanel({
                   <button
                     key={mode.id}
                     type="button"
-                    onClick={() => updateResize({ mode: mode.id })}
+                    onClick={() => {
+                      if (mode.id === 'preset') {
+                        const preset =
+                          allPresets.find((p) => p.id === config.resize.presetId) ?? allPresets[0];
+                        updateResize({
+                          mode: 'preset',
+                          presetId: preset.id,
+                          width: preset.width,
+                          height: preset.height,
+                        });
+                      } else {
+                        updateResize({ mode: mode.id });
+                      }
+                    }}
                     className={cn(
                       'px-3 py-2 rounded-xl text-xs font-medium border text-left transition-all cursor-pointer whitespace-nowrap truncate',
                       config.resize.mode === mode.id

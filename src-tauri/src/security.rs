@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use thiserror::Error;
 
 use crate::models::{ConflictPolicy, ImageFormatKind};
@@ -89,6 +91,17 @@ pub fn sanitize_filename_suffix(suffix: &str) -> String {
         .collect()
 }
 
+fn reservation_key(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().to_string()
+    }
+}
+
 /// Computes the target output directory and unique output file path, strictly verifying
 /// that the destination can never overwrite the original source image.
 pub fn resolve_safe_output_path(
@@ -101,7 +114,34 @@ pub fn resolve_safe_output_path(
     target_format: ImageFormatKind,
     conflict_policy: ConflictPolicy,
 ) -> Result<Option<PathBuf>, SecurityError> {
-    let base_out_dir = if use_default_subfolder || output_folder.trim().is_empty() {
+    resolve_safe_output_path_reserved(
+        source_canonical,
+        relative_path,
+        output_folder,
+        use_default_subfolder,
+        preserve_folder_structure,
+        filename_suffix,
+        target_format,
+        conflict_policy,
+        None,
+    )
+}
+
+/// Same as `resolve_safe_output_path`, plus thread-safe path reservation across parallel batch workers
+/// so two files mapping to the same destination filename never race or overwrite each other.
+pub fn resolve_safe_output_path_reserved(
+    source_canonical: &Path,
+    relative_path: &str,
+    output_folder: &str,
+    use_default_subfolder: bool,
+    preserve_folder_structure: bool,
+    filename_suffix: &str,
+    target_format: ImageFormatKind,
+    conflict_policy: ConflictPolicy,
+    reserved_paths: Option<&Mutex<HashSet<String>>>,
+) -> Result<Option<PathBuf>, SecurityError> {
+    let using_default_subfolder = use_default_subfolder || output_folder.trim().is_empty();
+    let base_out_dir = if using_default_subfolder {
         let parent = source_canonical.parent().ok_or_else(|| {
             SecurityError::InvalidPath("Source image has no parent directory".into())
         })?;
@@ -110,7 +150,7 @@ pub fn resolve_safe_output_path(
         PathBuf::from(output_folder.trim())
     };
 
-    let target_dir = if preserve_folder_structure && !relative_path.trim().is_empty() {
+    let target_dir = if !using_default_subfolder && preserve_folder_structure && !relative_path.trim().is_empty() {
         let sanitized_rel = sanitize_relative_subpath(relative_path)?;
         if let Some(rel_parent) = sanitized_rel.parent() {
             if !rel_parent.as_os_str().is_empty() {
@@ -134,16 +174,31 @@ pub fn resolve_safe_output_path(
     let clean_suffix = sanitize_filename_suffix(filename_suffix);
     let ext = target_format.extension();
 
+    let mut guard = reserved_paths.map(|m| match m.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    });
+
+    let is_taken = |p: &Path, g: &Option<std::sync::MutexGuard<'_, HashSet<String>>>| -> bool {
+        if p.exists() {
+            return true;
+        }
+        if let Some(ref set) = g {
+            return set.contains(&reservation_key(p));
+        }
+        false
+    };
+
     let mut candidate = target_dir.join(format!("{stem}{clean_suffix}.{ext}"));
 
-    if candidate.exists() {
+    if is_taken(&candidate, &guard) {
         match conflict_policy {
             ConflictPolicy::Skip => return Ok(None),
             ConflictPolicy::Rename => {
                 let mut counter: u32 = 1;
                 loop {
                     let next = target_dir.join(format!("{stem}{clean_suffix}_{counter}.{ext}"));
-                    if !next.exists() {
+                    if !is_taken(&next, &guard) {
                         candidate = next;
                         break;
                     }
@@ -158,9 +213,15 @@ pub fn resolve_safe_output_path(
         }
     }
 
+    let normalized = normalize_canonical_path(candidate);
+    if let Some(ref mut set) = guard {
+        set.insert(reservation_key(&normalized));
+    }
+    drop(guard);
+
     // Strict original-file protection: never allow output to match source path
     if let Ok(canon_parent) = fs::canonicalize(&target_dir).map(normalize_canonical_path) {
-        if let Some(fname) = candidate.file_name() {
+        if let Some(fname) = normalized.file_name() {
             let full_candidate = canon_parent.join(fname);
             if full_candidate == source_canonical {
                 return Err(SecurityError::OriginalOverwritePrevented(
@@ -170,7 +231,7 @@ pub fn resolve_safe_output_path(
         }
     }
 
-    Ok(Some(normalize_canonical_path(candidate)))
+    Ok(Some(normalized))
 }
 
 /// Parses a `#RRGGBB` hex string into `(r, g, b)`. Defaults to white `(255, 255, 255)` if malformed.

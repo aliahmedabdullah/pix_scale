@@ -1,9 +1,15 @@
-use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+use pixscale_lib::history::HistoryStore;
+use pixscale_lib::metadata::scan_folder_for_images;
 use pixscale_lib::models::*;
-use pixscale_lib::processor::{compute_target_dimensions, process_single_image, run_batch, BatchControl};
-use pixscale_lib::security::sanitize_relative_subpath;
+use pixscale_lib::processor::{
+    compute_target_dimensions, generate_preview_for_path, process_single_image, run_batch,
+    BatchControl,
+};
+use pixscale_lib::security::{normalize_canonical_path, sanitize_relative_subpath};
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -320,4 +326,148 @@ fn test_batch_processing_cancellation_and_large_image() {
     );
     // Reset happens on run_batch start; verify all complete when active
     assert_eq!(cancel_summary.total_images, 10);
+}
+
+#[test]
+fn test_parallel_batch_same_stem_no_collisions() {
+    let tmp = TempDir::new().unwrap();
+    let out_dir = tmp.path().join("out");
+
+    // Three files with the same stem in different formats / subfolders
+    let sub_a = tmp.path().join("a");
+    let sub_b = tmp.path().join("b");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+
+    let p1 = sub_a.join("hero.jpg");
+    let p2 = sub_a.join("hero.png");
+    let p3 = sub_b.join("hero.webp");
+    make_rgb_image(&p1, 600, 400, ImageFormat::Jpeg);
+    make_rgb_image(&p2, 600, 400, ImageFormat::Png);
+    make_rgb_image(&p3, 600, 400, ImageFormat::WebP);
+
+    let mut cfg = default_batch_config(&out_dir);
+    cfg.compression.output_format = OutputFormatOption::Jpeg;
+    cfg.output.preserve_folder_structure = false;
+    cfg.worker_concurrency = 4;
+
+    let items = vec![
+        item_for(&p1, "1"),
+        item_for(&p2, "2"),
+        item_for(&p3, "3"),
+    ];
+    let control = Arc::new(BatchControl::default());
+    let summary = run_batch("parallel-dup".into(), items, cfg, control, |_| {});
+
+    assert_eq!(summary.succeeded, 3);
+    assert_eq!(summary.failed, 0);
+
+    let unique_outputs: HashSet<String> = summary
+        .results
+        .iter()
+        .map(|r| r.output_path.clone())
+        .collect();
+    assert_eq!(unique_outputs.len(), 3);
+
+    for r in &summary.results {
+        assert_eq!(r.status, "success");
+        let decoded = image::open(&r.output_path).unwrap();
+        assert_eq!(decoded.dimensions(), (400, 267));
+    }
+}
+
+#[test]
+fn test_default_subfolder_does_not_duplicate_nested_path() {
+    let tmp = TempDir::new().unwrap();
+    let nested = tmp.path().join("album").join("vacation");
+    fs::create_dir_all(&nested).unwrap();
+    let img_path = nested.join("beach.png");
+    make_rgb_image(&img_path, 500, 500, ImageFormat::Png);
+
+    let scanned = scan_folder_for_images(tmp.path(), true).unwrap();
+    assert_eq!(scanned.len(), 1);
+    let (found_path, rel_path) = &scanned[0];
+
+    let mut cfg = default_batch_config(tmp.path());
+    cfg.output.use_default_subfolder = true;
+    cfg.output.preserve_folder_structure = true;
+    cfg.resize.width = 250;
+    cfg.resize.height = 250;
+
+    let item = BatchInputItem {
+        id: "nested-1".into(),
+        path: found_path.to_string_lossy().to_string(),
+        relative_path: rel_path.clone(),
+        filename: "beach.png".into(),
+    };
+    let res = process_single_image(&item, &cfg);
+    assert_eq!(res.status, "success");
+
+    let expected_parent = fs::canonicalize(&nested).unwrap().join("Processed");
+    let expected_parent = normalize_canonical_path(expected_parent);
+    assert_eq!(Path::new(&res.output_path).parent().unwrap(), expected_parent);
+}
+
+#[test]
+fn test_cover_fill_webp_lossless_and_live_preview() {
+    let tmp = TempDir::new().unwrap();
+    let out_dir = tmp.path().join("out");
+    let src = tmp.path().join("wide.png");
+    make_rgb_image(&src, 1200, 600, ImageFormat::Png);
+
+    let mut cfg = default_batch_config(&out_dir);
+    cfg.resize.width = 300;
+    cfg.resize.height = 300;
+    cfg.resize.fit_mode = FitMode::Cover;
+    cfg.compression.output_format = OutputFormatOption::Webp;
+    cfg.compression.webp_lossless = true;
+
+    let res = process_single_image(&item_for(&src, "cover-webp"), &cfg);
+    assert_eq!(res.status, "success", "error: {:?}", res.error);
+    let decoded = image::open(&res.output_path).unwrap();
+    assert_eq!(decoded.dimensions(), (300, 300));
+
+    let preview = generate_preview_for_path(&src, &cfg).unwrap();
+    assert!(preview.output_data_uri.starts_with("data:image/webp;base64,"));
+    assert_eq!((preview.output_width, preview.output_height), (300, 300));
+    assert!(preview.output_size > 0);
+}
+
+#[test]
+fn test_history_store_disk_and_in_memory() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("sub").join("history.sqlite3");
+    let store = HistoryStore::open(&db_path).unwrap();
+
+    let summary = BatchSummary {
+        batch_id: "b-1".into(),
+        timestamp: "2026-12-02T10:00:00Z".into(),
+        state: "completed".into(),
+        total_images: 5,
+        succeeded: 5,
+        failed: 0,
+        skipped: 0,
+        total_original_size: 1_000_000,
+        total_output_size: 400_000,
+        storage_saved_bytes: 600_000,
+        percentage_change: -60.0,
+        elapsed_ms: 250,
+        output_directory: tmp.path().to_string_lossy().to_string(),
+        output_format_label: "WebP".into(),
+        resize_summary: "800x600".into(),
+        compression_summary: "WebP Q85".into(),
+        results: Vec::new(),
+    };
+    store.record_batch(&summary).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1);
+    store.clear().unwrap();
+    assert_eq!(store.list().unwrap().len(), 0);
+
+    let mem = HistoryStore::open_in_memory().unwrap();
+    mem.record_batch(&summary).unwrap();
+    assert_eq!(mem.list().unwrap().len(), 1);
+
+    // Ensure normalize_canonical_path keeps standard paths intact
+    let plain = PathBuf::from("sample.png");
+    assert_eq!(normalize_canonical_path(plain.clone()), plain);
 }

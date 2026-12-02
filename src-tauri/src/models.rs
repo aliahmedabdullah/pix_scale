@@ -242,3 +242,13 @@ pub struct SystemInfo {
     pub platform: String,
     pub version: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewImageResult {
+    pub output_data_uri: String,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub output_size: u64,
+    pub output_format: ImageFormatKind,
+}

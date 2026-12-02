@@ -19,7 +19,7 @@ import type {
   QueuedImage,
 } from '../types';
 import { cn, formatBytes, formatFormatLabel } from '../lib/utils';
-import { isTauriRuntime } from '../lib/backend';
+import { isTauriRuntime, previewProcessedImageNative } from '../lib/backend';
 import { describeExifOrientation } from '../lib/exif';
 import { downloadSingleResult, generateSingleWebPreview } from '../lib/webEngine';
 import { Button } from './ui/primitives';
@@ -126,12 +126,28 @@ export function ImagePreviewModal({
               outFormat: live.outputFormat,
               exifOrientation: q.exifOrientation,
             });
-          } else {
-            const fullSrc = isTauriRuntime() && q.path ? convertFileSrc(q.path) : q.thumbnailUrl;
+          } else if (isTauriRuntime() && q.path) {
+            const live = await previewProcessedImageNative(q.path, config);
+            if (cancelled) return;
             setPreviewData({
               filename: q.filename,
-              originalUrl: fullSrc,
-              outputUrl: fullSrc,
+              originalUrl: convertFileSrc(q.path),
+              outputUrl: live.outputDataUri,
+              origW: q.width,
+              origH: q.height,
+              outW: live.outputWidth,
+              outH: live.outputHeight,
+              origSize: q.fileSize,
+              outSize: live.outputSize,
+              origFormat: q.format,
+              outFormat: live.outputFormat,
+              exifOrientation: q.exifOrientation,
+            });
+          } else {
+            setPreviewData({
+              filename: q.filename,
+              originalUrl: q.thumbnailUrl,
+              outputUrl: q.thumbnailUrl,
               origW: q.width,
               origH: q.height,
               outW: q.width,

@@ -10,9 +10,9 @@ use crate::history::HistoryStore;
 use crate::metadata::{generate_thumbnail_data_uri, inspect_image_metadata, read_exif_orientation, scan_folder_for_images};
 use crate::models::{
     BatchConfig, BatchInputItem, BatchProgressEvent, BatchSummary, HistoryRecord, ImageMetadata,
-    SystemInfo,
+    PreviewImageResult, SystemInfo,
 };
-use crate::processor::{run_batch, BatchControl};
+use crate::processor::{generate_preview_for_path, run_batch, BatchControl};
 use crate::security::normalize_canonical_path;
 
 pub struct AppState {
@@ -148,6 +148,16 @@ pub async fn generate_thumbnail(path: String, max_edge: Option<u32>) -> Result<S
     let orientation = read_exif_orientation(&pb);
     let (data_uri, _) = generate_thumbnail_data_uri(&pb, orientation, max_edge.unwrap_or(240))?;
     Ok(data_uri)
+}
+
+#[tauri::command]
+pub async fn preview_processed_image(
+    path: String,
+    config: BatchConfig,
+) -> Result<PreviewImageResult, String> {
+    tauri::async_runtime::spawn_blocking(move || generate_preview_for_path(&PathBuf::from(path), &config))
+        .await
+        .map_err(|e| format!("Preview task failed: {e}"))?
 }
 
 #[tauri::command]

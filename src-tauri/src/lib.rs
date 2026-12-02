@@ -42,6 +42,7 @@ pub fn run() {
             commands::inspect_dropped_paths,
             commands::get_image_metadata,
             commands::generate_thumbnail,
+            commands::preview_processed_image,
             commands::start_batch_processing,
             commands::pause_batch_processing,
             commands::resume_batch_processing,

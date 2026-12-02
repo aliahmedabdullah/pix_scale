@@ -1,7 +1,9 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageEncoder, ImageReader, Rgb, RgbImage};
+use image::{DynamicImage, GenericImageView, ImageEncoder, Rgb, RgbImage};
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
@@ -9,14 +11,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use crate::metadata::{apply_exif_orientation, generate_thumbnail_data_uri, read_exif_orientation};
+use crate::metadata::{
+    apply_exif_orientation, generate_thumbnail_data_uri, open_image_reader, read_exif_orientation,
+};
 use crate::models::{
     BatchConfig, BatchInputItem, BatchProgressEvent, BatchSummary, CompressionConfig, FitMode,
-    ImageFormatKind, OutputFormatOption, PngCompressionLevel, ProcessedImageResult,
-    ProcessingStateKind, ResizeConfig, ResizeMode,
+    ImageFormatKind, OutputFormatOption, PngCompressionLevel, PreviewImageResult,
+    ProcessedImageResult, ProcessingStateKind, ResizeConfig, ResizeMode,
 };
 use crate::security::{
-    atomic_write_file, parse_hex_rgb, resolve_safe_output_path, validate_input_image_path,
+    atomic_write_file, parse_hex_rgb, resolve_safe_output_path_reserved, validate_input_image_path,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +260,13 @@ pub fn encode_image_bytes(
             } else {
                 img.to_rgb8()
             };
+            if rgb.width() > 65_535 || rgb.height() > 65_535 {
+                return Err(format!(
+                    "Image dimensions {}x{} exceed JPEG maximum (65535px)",
+                    rgb.width(),
+                    rgb.height()
+                ));
+            }
             let mut out = Vec::new();
             let quality = compression.jpeg_quality.clamp(1, 100);
             let mut encoder = jpeg_encoder::Encoder::new(&mut out, quality);
@@ -293,22 +304,113 @@ pub fn encode_image_bytes(
         }
         ImageFormatKind::Webp => {
             let rgba = img.to_rgba8();
+            if rgba.width() > 16_383 || rgba.height() > 16_383 {
+                return Err(format!(
+                    "Image dimensions {}x{} exceed WebP maximum (16383px)",
+                    rgba.width(),
+                    rgba.height()
+                ));
+            }
             let encoder = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height());
-            let mem = if compression.webp_lossless {
-                encoder.encode_lossless()
-            } else {
-                let quality = compression.webp_quality.clamp(1, 100) as f32;
-                encoder.encode(quality)
-            };
+            let quality = compression.webp_quality.clamp(1, 100) as f32;
+            let mem = encoder
+                .encode_simple(compression.webp_lossless, quality)
+                .map_err(|e| format!("WebP encoding failed: {e:?}"))?;
             Ok(mem.to_vec())
         }
     }
+}
+
+struct RenderedImageBytes {
+    bytes: Vec<u8>,
+    orig_w: u32,
+    orig_h: u32,
+    out_w: u32,
+    out_h: u32,
+    target_format: ImageFormatKind,
+}
+
+fn render_processed_bytes(
+    canonical: &Path,
+    source_format: ImageFormatKind,
+    config: &BatchConfig,
+) -> Result<RenderedImageBytes, String> {
+    let target_format = match config.compression.output_format {
+        OutputFormatOption::Original => source_format,
+        OutputFormatOption::Jpeg => ImageFormatKind::Jpeg,
+        OutputFormatOption::Png => ImageFormatKind::Png,
+        OutputFormatOption::Webp => ImageFormatKind::Webp,
+    };
+
+    let orientation = read_exif_orientation(canonical);
+    let decoded = open_image_reader(canonical)?
+        .decode()
+        .map_err(|e| format!("Failed to decode image: {e}"))?;
+
+    let oriented = apply_exif_orientation(decoded, orientation);
+    let (orig_w, orig_h) = oriented.dimensions();
+    let dims = compute_target_dimensions(orig_w, orig_h, &config.resize);
+
+    let cropped = if dims.crop_x != 0 || dims.crop_y != 0 || dims.crop_w != orig_w || dims.crop_h != orig_h {
+        oriented.crop_imm(dims.crop_x, dims.crop_y, dims.crop_w, dims.crop_h)
+    } else {
+        oriented
+    };
+
+    let resized = if cropped.width() != dims.width || cropped.height() != dims.height {
+        cropped.resize_exact(dims.width, dims.height, FilterType::Lanczos3)
+    } else {
+        cropped
+    };
+
+    let bytes = encode_image_bytes(&resized, target_format, &config.compression)?;
+    Ok(RenderedImageBytes {
+        bytes,
+        orig_w,
+        orig_h,
+        out_w: dims.width,
+        out_h: dims.height,
+        target_format,
+    })
+}
+
+/// Generates an in-memory before/after preview using the exact Rust resize & compression pipeline.
+pub fn generate_preview_for_path(
+    path: &Path,
+    config: &BatchConfig,
+) -> Result<PreviewImageResult, String> {
+    let (canonical, source_format) =
+        validate_input_image_path(path).map_err(|e| e.to_string())?;
+    let rendered = render_processed_bytes(&canonical, source_format, config)?;
+    let mime = match rendered.target_format {
+        ImageFormatKind::Jpeg => "image/jpeg",
+        ImageFormatKind::Png => "image/png",
+        ImageFormatKind::Webp => "image/webp",
+    };
+    let output_size = rendered.bytes.len() as u64;
+    let b64 = BASE64.encode(&rendered.bytes);
+    Ok(PreviewImageResult {
+        output_data_uri: format!("data:{mime};base64,{b64}"),
+        output_width: rendered.out_w,
+        output_height: rendered.out_h,
+        output_size,
+        output_format: rendered.target_format,
+    })
 }
 
 /// Processes a single image file on disk safely and atomically, releasing all pixel buffers upon return.
 pub fn process_single_image(
     item: &BatchInputItem,
     config: &BatchConfig,
+) -> ProcessedImageResult {
+    process_single_image_reserved(item, config, None)
+}
+
+/// Same as `process_single_image`, using an optional shared reservation set for parallel batches.
+pub fn process_single_image_reserved(
+    item: &BatchInputItem,
+    config: &BatchConfig,
+    reserved_paths: Option<&Mutex<HashSet<String>>>,
 ) -> ProcessedImageResult {
     let source_path = Path::new(&item.path);
 
@@ -343,7 +445,7 @@ pub fn process_single_image(
         OutputFormatOption::Webp => ImageFormatKind::Webp,
     };
 
-    let output_path = match resolve_safe_output_path(
+    let output_path = match resolve_safe_output_path_reserved(
         &canonical,
         &item.relative_path,
         &config.output.output_folder,
@@ -352,6 +454,7 @@ pub fn process_single_image(
         &config.output.filename_suffix,
         target_format,
         config.output.conflict_policy,
+        reserved_paths,
     ) {
         Ok(Some(p)) => p,
         Ok(None) => {
@@ -394,14 +497,8 @@ pub fn process_single_image(
         }
     };
 
-    let orientation = read_exif_orientation(&canonical);
-
-    let decoded = match ImageReader::open(&canonical)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(|e| e.to_string())
-        .and_then(|r| r.decode().map_err(|e| e.to_string()))
-    {
-        Ok(img) => img,
+    let rendered = match render_processed_bytes(&canonical, source_format, config) {
+        Ok(r) => r,
         Err(err) => {
             return ProcessedImageResult {
                 id: item.id.clone(),
@@ -417,63 +514,24 @@ pub fn process_single_image(
                 output_size: 0,
                 output_format: target_format,
                 status: "failed".into(),
-                error: Some(format!("Failed to decode image: {err}")),
-                thumbnail_url: String::new(),
-            };
-        }
-    };
-
-    let oriented = apply_exif_orientation(decoded, orientation);
-    let (orig_w, orig_h) = oriented.dimensions();
-    let dims = compute_target_dimensions(orig_w, orig_h, &config.resize);
-
-    let cropped = if dims.crop_x != 0 || dims.crop_y != 0 || dims.crop_w != orig_w || dims.crop_h != orig_h {
-        oriented.crop_imm(dims.crop_x, dims.crop_y, dims.crop_w, dims.crop_h)
-    } else {
-        oriented
-    };
-
-    let resized = if cropped.width() != dims.width || cropped.height() != dims.height {
-        cropped.resize_exact(dims.width, dims.height, FilterType::Lanczos3)
-    } else {
-        cropped
-    };
-
-    let encoded_bytes = match encode_image_bytes(&resized, target_format, &config.compression) {
-        Ok(b) => b,
-        Err(err) => {
-            return ProcessedImageResult {
-                id: item.id.clone(),
-                source_path: canonical.to_string_lossy().to_string(),
-                original_filename: item.filename.clone(),
-                output_path: String::new(),
-                output_filename: String::new(),
-                original_width: orig_w,
-                original_height: orig_h,
-                output_width: dims.width,
-                output_height: dims.height,
-                original_size,
-                output_size: 0,
-                output_format: target_format,
-                status: "failed".into(),
                 error: Some(err),
                 thumbnail_url: String::new(),
             };
         }
     };
 
-    let output_size = encoded_bytes.len() as u64;
-    if let Err(err) = atomic_write_file(&output_path, &encoded_bytes) {
+    let output_size = rendered.bytes.len() as u64;
+    if let Err(err) = atomic_write_file(&output_path, &rendered.bytes) {
         return ProcessedImageResult {
             id: item.id.clone(),
             source_path: canonical.to_string_lossy().to_string(),
             original_filename: item.filename.clone(),
             output_path: String::new(),
             output_filename: String::new(),
-            original_width: orig_w,
-            original_height: orig_h,
-            output_width: dims.width,
-            output_height: dims.height,
+            original_width: rendered.orig_w,
+            original_height: rendered.orig_h,
+            output_width: rendered.out_w,
+            output_height: rendered.out_h,
             original_size,
             output_size: 0,
             output_format: target_format,
@@ -484,8 +542,11 @@ pub fn process_single_image(
     }
 
     // Explicitly drop large buffers before generating tiny result thumbnail
-    drop(encoded_bytes);
-    drop(resized);
+    let orig_w = rendered.orig_w;
+    let orig_h = rendered.orig_h;
+    let out_w = rendered.out_w;
+    let out_h = rendered.out_h;
+    drop(rendered);
 
     let thumb = generate_thumbnail_data_uri(&output_path, 1, 160)
         .map(|(url, _)| url)
@@ -505,8 +566,8 @@ pub fn process_single_image(
         output_filename,
         original_width: orig_w,
         original_height: orig_h,
-        output_width: dims.width,
-        output_height: dims.height,
+        output_width: out_w,
+        output_height: out_h,
         original_size,
         output_size,
         output_format: target_format,
@@ -536,6 +597,7 @@ where
     let failed = Arc::new(AtomicUsize::new(0));
     let skipped = Arc::new(AtomicUsize::new(0));
     let results_arc: Arc<Mutex<Vec<ProcessedImageResult>>> = Arc::new(Mutex::new(Vec::with_capacity(total)));
+    let reserved_paths: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
     let max_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -554,7 +616,7 @@ where
                 return;
             }
 
-            let res = process_single_image(item, &config);
+            let res = process_single_image_reserved(item, &config, Some(&reserved_paths));
             let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
             match res.status.as_str() {
                 "success" => {

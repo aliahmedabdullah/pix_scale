@@ -61,6 +61,21 @@ export async function inspectDroppedPathsNative(
   return invoke<QueuedImage[]>('inspect_dropped_paths', { paths, includeSubfolders });
 }
 
+export interface NativePreviewResult {
+  outputDataUri: string;
+  outputWidth: number;
+  outputHeight: number;
+  outputSize: number;
+  outputFormat: QueuedImage['format'];
+}
+
+export async function previewProcessedImageNative(
+  path: string,
+  config: BatchConfig
+): Promise<NativePreviewResult> {
+  return invoke<NativePreviewResult>('preview_processed_image', { path, config });
+}
+
 export async function selectOutputFolder(): Promise<string | null> {
   if (isTauriRuntime()) {
     return invoke<string | null>('select_output_folder');

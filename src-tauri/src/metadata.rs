@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader};
+use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Limits};
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
@@ -8,6 +8,22 @@ use walkdir::WalkDir;
 
 use crate::models::{ImageFormatKind, ImageMetadata};
 use crate::security::validate_input_image_path;
+
+/// Opens an `ImageReader` with guessed format and generous memory limits (up to 2 GiB)
+/// so high-megapixel camera photos do not fail with default allocation limits.
+pub fn open_image_reader(path: &Path) -> Result<ImageReader<BufReader<File>>, String> {
+    let mut reader = ImageReader::open(path)
+        .map_err(|e| format!("Cannot open image: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("Unreadable image format: {e}"))?;
+
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(2 * 1024 * 1024 * 1024);
+    limits.max_image_width = Some(65_535);
+    limits.max_image_height = Some(65_535);
+    reader.limits(limits);
+    Ok(reader)
+}
 
 /// Reads EXIF Orientation tag (1..=8) from image bytes if present. Defaults to 1.
 pub fn read_exif_orientation(path: &Path) -> u16 {
@@ -51,10 +67,7 @@ pub fn inspect_image_metadata(path: &Path, relative_path: Option<String>) -> Res
     let orientation = read_exif_orientation(&canonical);
 
     // Header-only dimension check first to validate readable image without full decode
-    let reader = ImageReader::open(&canonical)
-        .map_err(|e| format!("Cannot open image: {e}"))?
-        .with_guessed_format()
-        .map_err(|e| format!("Unreadable image format: {e}"))?;
+    let reader = open_image_reader(&canonical)?;
 
     let (raw_w, raw_h) = reader
         .into_dimensions()
@@ -96,10 +109,8 @@ pub fn generate_thumbnail_data_uri(
     orientation: u16,
     max_edge: u32,
 ) -> Result<(String, bool), String> {
-    let decoded = ImageReader::open(path)
+    let decoded = open_image_reader(path)
         .map_err(|e| format!("Failed to open image for thumbnail: {e}"))?
-        .with_guessed_format()
-        .map_err(|e| format!("Invalid image format: {e}"))?
         .decode()
         .map_err(|e| format!("Corrupted image data: {e}"))?;
 

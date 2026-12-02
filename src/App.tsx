@@ -343,6 +343,7 @@ export default function App() {
 
   const handleDropDataTransfer = useCallback(
     async (dataTransfer: DataTransfer) => {
+      if (isTauriRuntime()) return;
       setIsImporting(true);
       try {
         const entries = await extractDroppedFiles(
