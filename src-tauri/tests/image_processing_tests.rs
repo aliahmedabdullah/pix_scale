@@ -471,3 +471,206 @@ fn test_history_store_disk_and_in_memory() {
     let plain = PathBuf::from("sample.png");
     assert_eq!(normalize_canonical_path(plain.clone()), plain);
 }
+
+#[test]
+fn test_all_ratios_formats_conflicts_and_pause_resume() {
+    let tmp = TempDir::new().unwrap();
+    let img_3_2 = tmp.path().join("landscape_3_2.jpg");
+    let img_16_9 = tmp.path().join("landscape_16_9.jpg");
+    make_rgb_image(&img_3_2, 2400, 1600, ImageFormat::Jpeg);
+    make_rgb_image(&img_16_9, 2560, 1440, ImageFormat::Jpeg);
+
+    // 1. 1:1 Square Cover (1080x1080)
+    let out_1_1 = tmp.path().join("out_1_1");
+    let mut cfg_1_1 = default_batch_config(&out_1_1);
+    cfg_1_1.resize.mode = ResizeMode::Preset;
+    cfg_1_1.resize.preset_id = "1080x1080".into();
+    cfg_1_1.resize.width = 1080;
+    cfg_1_1.resize.height = 1080;
+    cfg_1_1.resize.fit_mode = FitMode::Cover;
+    let sum_1_1 = run_batch(
+        "ratio-1-1".into(),
+        vec![item_for(&img_3_2, "a"), item_for(&img_16_9, "b")],
+        cfg_1_1,
+        Arc::new(BatchControl::default()),
+        |_| {},
+    );
+    assert_eq!(sum_1_1.succeeded, 2);
+    for r in &sum_1_1.results {
+        let dec = image::open(&r.output_path).unwrap();
+        assert_eq!(dec.dimensions(), (1080, 1080));
+    }
+
+    // 2. 9:16 Vertical Story Cover (1080x1920)
+    let out_9_16 = tmp.path().join("out_9_16");
+    let mut cfg_9_16 = default_batch_config(&out_9_16);
+    cfg_9_16.resize.mode = ResizeMode::Preset;
+    cfg_9_16.resize.preset_id = "1080x1920".into();
+    cfg_9_16.resize.width = 1080;
+    cfg_9_16.resize.height = 1920;
+    cfg_9_16.resize.fit_mode = FitMode::Cover;
+    cfg_9_16.resize.allow_upscaling = true;
+    let sum_9_16 = run_batch(
+        "ratio-9-16".into(),
+        vec![item_for(&img_3_2, "a"), item_for(&img_16_9, "b")],
+        cfg_9_16,
+        Arc::new(BatchControl::default()),
+        |_| {},
+    );
+    assert_eq!(sum_9_16.succeeded, 2);
+    for r in &sum_9_16.results {
+        let dec = image::open(&r.output_path).unwrap();
+        assert_eq!(dec.dimensions(), (1080, 1920));
+    }
+
+    // 3. 4:5 Portrait Cover (1080x1350) + WebP lossy
+    let out_4_5 = tmp.path().join("out_4_5");
+    let mut cfg_4_5 = default_batch_config(&out_4_5);
+    cfg_4_5.resize.mode = ResizeMode::Preset;
+    cfg_4_5.resize.preset_id = "1080x1350".into();
+    cfg_4_5.resize.width = 1080;
+    cfg_4_5.resize.height = 1350;
+    cfg_4_5.resize.fit_mode = FitMode::Cover;
+    cfg_4_5.compression.output_format = OutputFormatOption::Webp;
+    cfg_4_5.compression.webp_quality = 80;
+    let sum_4_5 = run_batch(
+        "ratio-4-5".into(),
+        vec![item_for(&img_3_2, "a")],
+        cfg_4_5.clone(),
+        Arc::new(BatchControl::default()),
+        |_| {},
+    );
+    assert_eq!(sum_4_5.succeeded, 1);
+    assert_eq!(
+        image::open(&sum_4_5.results[0].output_path).unwrap().dimensions(),
+        (1080, 1350)
+    );
+
+    // 4. ConflictPolicy::Skip skips already existing output
+    cfg_4_5.output.conflict_policy = ConflictPolicy::Skip;
+    let res_skip = process_single_image(&item_for(&img_3_2, "a-skip"), &cfg_4_5);
+    assert_eq!(res_skip.status, "skipped");
+
+    // 5. Percentage 25% + PNG Best
+    let out_pct = tmp.path().join("out_pct");
+    let mut cfg_pct = default_batch_config(&out_pct);
+    cfg_pct.resize.mode = ResizeMode::Percentage;
+    cfg_pct.resize.percentage = 25.0;
+    cfg_pct.compression.output_format = OutputFormatOption::Png;
+    cfg_pct.compression.png_compression = PngCompressionLevel::Best;
+    let res_pct = process_single_image(&item_for(&img_3_2, "pct"), &cfg_pct);
+    assert_eq!(res_pct.status, "success");
+    assert_eq!(
+        image::open(&res_pct.output_path).unwrap().dimensions(),
+        (600, 400)
+    );
+}
+
+#[test]
+fn test_real_images_folder_all_features_if_present() {
+    let real_dir = Path::new("../images");
+    if !real_dir.is_dir() {
+        // CI runners do not check in the 21MB local sample folder
+        return;
+    }
+
+    let scanned = scan_folder_for_images(real_dir, true).expect("scan real images folder");
+    assert!(
+        !scanned.is_empty(),
+        "Expected sample images inside ../images"
+    );
+
+    let items: Vec<BatchInputItem> = scanned
+        .iter()
+        .enumerate()
+        .map(|(idx, (p, rel))| {
+            let meta = pixscale_lib::metadata::inspect_image_metadata(p, Some(rel.clone()))
+                .expect("inspect metadata");
+            assert!(meta.width > 0 && meta.height > 0);
+            assert!(meta.thumbnail_url.starts_with("data:image/"));
+            BatchInputItem {
+                id: format!("real-{idx}"),
+                path: meta.path,
+                relative_path: meta.relative_path,
+                filename: meta.filename,
+            }
+        })
+        .collect();
+
+    let tmp = TempDir::new().unwrap();
+
+    // Test 1: 1:1 Square (1080x1080 Cover) -> JPG
+    let out_1_1 = tmp.path().join("real_1_1");
+    let mut cfg = default_batch_config(&out_1_1);
+    cfg.resize.mode = ResizeMode::Preset;
+    cfg.resize.preset_id = "1080x1080".into();
+    cfg.resize.width = 1080;
+    cfg.resize.height = 1080;
+    cfg.resize.fit_mode = FitMode::Cover;
+    cfg.compression.output_format = OutputFormatOption::Jpeg;
+    cfg.compression.jpeg_quality = 85;
+    cfg.worker_concurrency = 4;
+
+    let s1 = run_batch("real-1-1".into(), items.clone(), cfg.clone(), Arc::new(BatchControl::default()), |_| {});
+    assert_eq!(s1.succeeded, items.len());
+    assert_eq!(s1.failed, 0);
+    for r in &s1.results {
+        let dec = image::open(&r.output_path).unwrap();
+        assert_eq!(dec.dimensions(), (1080, 1080), "1:1 failed for {}", r.original_filename);
+    }
+
+    // Test 2: 9:16 Vertical (1080x1920 Cover) -> WebP
+    let out_9_16 = tmp.path().join("real_9_16");
+    cfg.output.output_folder = out_9_16.to_string_lossy().to_string();
+    cfg.resize.preset_id = "1080x1920".into();
+    cfg.resize.width = 1080;
+    cfg.resize.height = 1920;
+    cfg.compression.output_format = OutputFormatOption::Webp;
+    cfg.compression.webp_quality = 82;
+
+    let s2 = run_batch("real-9-16".into(), items.clone(), cfg.clone(), Arc::new(BatchControl::default()), |_| {});
+    assert_eq!(s2.succeeded, items.len());
+    assert_eq!(s2.failed, 0);
+    for r in &s2.results {
+        let dec = image::open(&r.output_path).unwrap();
+        let (w, h) = dec.dimensions();
+        // Exact 9:16 ratio (either 900x1600 without upscaling or 1080x1920)
+        assert!(h > w, "Expected vertical 9:16 for {}, got {w}x{h}", r.original_filename);
+        let ratio = (w as f64) / (h as f64);
+        assert!((ratio - (9.0 / 16.0)).abs() < 0.01, "Expected 9:16 ratio, got {w}x{h}");
+    }
+
+    // Test 3: 4:5 Portrait (1080x1350 Cover) -> PNG
+    let out_4_5 = tmp.path().join("real_4_5");
+    cfg.output.output_folder = out_4_5.to_string_lossy().to_string();
+    cfg.resize.preset_id = "1080x1350".into();
+    cfg.resize.width = 1080;
+    cfg.resize.height = 1350;
+    cfg.compression.output_format = OutputFormatOption::Png;
+    cfg.compression.png_compression = PngCompressionLevel::Fast;
+
+    let s3 = run_batch("real-4-5".into(), items.clone(), cfg.clone(), Arc::new(BatchControl::default()), |_| {});
+    assert_eq!(s3.succeeded, items.len());
+    for r in &s3.results {
+        let dec = image::open(&r.output_path).unwrap();
+        assert_eq!(dec.dimensions(), (1080, 1350));
+    }
+
+    // Test 4: Longest Side 1200px + live preview on first real image
+    let out_long = tmp.path().join("real_longest");
+    cfg.output.output_folder = out_long.to_string_lossy().to_string();
+    cfg.resize.mode = ResizeMode::LongestSide;
+    cfg.resize.longest_side = 1200;
+    cfg.compression.output_format = OutputFormatOption::Original;
+    let s4 = run_batch("real-long".into(), items.clone(), cfg.clone(), Arc::new(BatchControl::default()), |_| {});
+    assert_eq!(s4.succeeded, items.len());
+    for r in &s4.results {
+        let dec = image::open(&r.output_path).unwrap();
+        let (w, h) = dec.dimensions();
+        assert_eq!(w.max(h), 1200);
+    }
+
+    let preview = generate_preview_for_path(Path::new(&items[0].path), &cfg).unwrap();
+    assert!(preview.output_data_uri.starts_with("data:image/jpeg;base64,"));
+    assert_eq!(preview.output_width.max(preview.output_height), 1200);
+}

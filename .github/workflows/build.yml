@@ -87,6 +87,28 @@ jobs:
           Copy-Item "src-tauri/target/release/bundle/nsis/*.exe" dist-artifacts/
           Copy-Item "src-tauri/target/release/bundle/msi/*.msi" dist-artifacts/
 
+      - name: Verify Windows NSIS installer and executable
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem "dist-artifacts/*-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "Missing NSIS setup.exe" }
+          Write-Host "Installing $($setup.Name) silently..."
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer exited with code $($p.ExitCode)" }
+          $installedExe = Join-Path $env:LOCALAPPDATA "PixScale\pixscale.exe"
+          $uninstaller = Join-Path $env:LOCALAPPDATA "PixScale\uninstall.exe"
+          if (-not (Test-Path $installedExe)) { throw "Installed pixscale.exe not found at $installedExe" }
+          if (-not (Test-Path $uninstaller)) { throw "Uninstaller not found at $uninstaller" }
+          Write-Host "Verified installed exe at $installedExe"
+          $app = Start-Process -FilePath $installedExe -PassThru
+          Start-Sleep -Seconds 4
+          if ($app.HasExited) {
+            throw "Installed pixscale.exe exited prematurely with code $($app.ExitCode)"
+          }
+          Stop-Process -Id $app.Id -Force
+          Start-Process -FilePath $uninstaller -ArgumentList "/S" -Wait -PassThru | Out-Null
+
       - name: Build Linux package (.deb)
         if: matrix.os == 'ubuntu-latest'
         run: |

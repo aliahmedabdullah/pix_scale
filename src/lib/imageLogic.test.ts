@@ -88,6 +88,26 @@ test('Percentage and Longest Side modes compute accurate dimensions', () => {
   assert.deepEqual({ w: longSide.width, h: longSide.height }, { w: 2000, h: 1500 });
 });
 
+test('1:1 and 9:16 presets in Cover mode produce distinct exact ratios for landscape 3:2 images', () => {
+  const square = computeTargetDimensions(
+    2400,
+    1600,
+    { ...baseResize, mode: 'preset', presetId: '1080x1080', fitMode: 'cover' },
+    BUILTIN_PRESETS
+  );
+  assert.deepEqual({ w: square.width, h: square.height }, { w: 1080, h: 1080 });
+
+  const vertical = computeTargetDimensions(
+    2400,
+    1600,
+    { ...baseResize, mode: 'preset', presetId: '1080x1920', fitMode: 'cover' },
+    BUILTIN_PRESETS
+  );
+  // Without upscaling, 2400x1600 caps 1080x1920 proportionally to 900x1600 (exact 9:16)
+  assert.deepEqual({ w: vertical.width, h: vertical.height }, { w: 900, h: 1600 });
+  assert.ok(Math.abs(vertical.width / vertical.height - 9 / 16) < 0.001);
+});
+
 test('Magic-byte validator recognizes JPEG, PNG, WebP and rejects invalid headers', () => {
   const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]).buffer;
   assert.equal(detectFormatFromMagicBytes(jpeg), 'jpeg');

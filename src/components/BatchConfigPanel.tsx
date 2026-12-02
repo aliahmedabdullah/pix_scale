@@ -229,6 +229,10 @@ export function BatchConfigPanel({
                           presetId: preset.id,
                           width: preset.width,
                           height: preset.height,
+                          fitMode:
+                            config.resize.mode !== 'preset' && config.resize.fitMode === 'contain'
+                              ? 'cover'
+                              : config.resize.fitMode,
                         });
                       } else {
                         updateResize({ mode: mode.id });
@@ -271,9 +275,16 @@ export function BatchConfigPanel({
 
                   <button
                     type="button"
-                    onClick={() =>
-                      updateResize({ lockAspectRatio: !config.resize.lockAspectRatio })
-                    }
+                    onClick={() => {
+                      const nextLocked = !config.resize.lockAspectRatio;
+                      updateResize({
+                        lockAspectRatio: nextLocked,
+                        fitMode:
+                          !nextLocked && config.resize.fitMode === 'contain'
+                            ? 'cover'
+                            : config.resize.fitMode,
+                      });
+                    }}
                     title={
                       config.resize.lockAspectRatio
                         ? 'Aspect ratio locked — click to unlock'
@@ -548,6 +559,15 @@ export function BatchConfigPanel({
                 <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
                   {FIT_MODE_INFO[config.resize.fitMode].description}
                 </p>
+                {config.resize.fitMode === 'contain' &&
+                  (config.resize.mode === 'preset' || !config.resize.lockAspectRatio) && (
+                    <p className="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-400 leading-relaxed">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>
+                        Contain keeps each image’s original aspect ratio. Use <strong>Cover</strong> to crop to exact 1:1, 4:5, or 9:16 dimensions.
+                      </span>
+                    </p>
+                  )}
               </div>
             )}
 
